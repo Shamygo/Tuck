@@ -46,7 +46,7 @@ Turn on **Open Tuck at login** in Settings so it's always running.
 | --- | --- |
 | Really close a window | Hold Option and click the red button |
 | Quit a hidden app | Open Tuck's menu, hold Option, and click the app |
-| Force quit a hidden app | Tuck's menu > **Force Quit** (unsaved work is lost) |
+| Force quit a hidden app | Tuck's menu > **Force Quit** (ends background parts too, and unsaved work is lost) |
 | Keep an app's Dock icon, and only hide its windows | Untick **No Dock icon** in Settings |
 
 ## Good to know
@@ -54,6 +54,7 @@ Turn on **Open Tuck at login** in Settings so it's always running.
 - **Apps you add have no Dock icon the whole time they're running**, not only while hidden. macOS only lets an icon be left off when an app starts, so Tuck quickly quits and reopens apps that start normally. If you opened one with a file or link, open that again.
 - While an app has no Dock icon, it also has no menus at the top of the screen and isn't in Command-Tab.
 - The red button hides all of an app's windows, not just one.
+- Hiding an app isn't quitting it. Remote access apps such as AnyDesk stay reachable while hidden, so quit them from Tuck's menu when you're done.
 - Tuck never changes other apps' files.
 - Tuck relies on an undocumented macOS feature to remove Dock icons, so a future macOS update could break that part.
 - Tuck has only been tested on macOS 27.3 with Apple silicon. If you try it on something else, [tell us how it goes](https://github.com/Shamygo/Tuck/issues).
@@ -64,7 +65,7 @@ Turn on **Open Tuck at login** in Settings so it's always running.
 
 **The Dock icon is still there.** If the app is pinned, right-click its icon and choose **Options > Remove from Dock**. Otherwise, open Tuck's menu and choose **Relaunch … Without Dock Icon**. Some apps turn their own icon back on.
 
-**An app closes and doesn't come back when I open it.** Update to Tuck 1.3 or later. Earlier versions did this with apps that keep a helper running in the background, such as AnyDesk.
+**An app closes and doesn't come back when I open it.** Update to the latest version of Tuck. Earlier versions did this with apps that keep a helper running in the background, such as AnyDesk.
 
 **I can't see Tuck in the menu bar.** The menu bar may be full. Open Tuck again from Applications to show its settings.
 

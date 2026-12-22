@@ -146,12 +146,32 @@ final class AppManager: ObservableObject {
         }
     }
 
-    /// Ends the app at once. Unsaved changes are lost, as with the Force Quit window.
+    /// Asks every copy of the app to quit, including helpers that would otherwise keep running unseen.
+    func quit(_ item: RunningManaged) {
+        Self.liveInstances(of: item.entry.bundleID).forEach { $0.terminate() }
+    }
+
+    /// Ends the whole app at once, background parts included. Unsaved changes are lost, as with the Force Quit window.
     func forceQuit(_ app: NSRunningApplication) {
         let pid = app.processIdentifier
-        guard pid > 0, !app.isTerminated else { return }
-        log.notice("force quitting \(pid)")
-        if !app.forceTerminate() { kill(pid, SIGKILL) }
+        guard pid > 0 else { return }
+        let pids = Set(Self.processes(running: app.executableURL)).union([pid])
+        log.notice("force quitting \(pid) and \(pids.count - 1) helpers")
+        pids.forEach { kill($0, SIGKILL) }
+    }
+
+    /// Processes started from exactly this executable. Background services don't show up as NSRunningApplications.
+    static func processes(running executable: URL?) -> [pid_t] {
+        // realpath, because URL's own symlink resolving drops "/private" and wouldn't match proc_pidpath.
+        guard let executable, let real = realpath(executable.path, nil) else { return [] }
+        defer { free(real) }
+        let path = String(cString: real)
+        var pids = [pid_t](repeating: 0, count: Int(proc_listallpids(nil, 0)) + 64)
+        let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        return pids.prefix(Int(max(0, count))).filter { pid in
+            var buffer = [CChar](repeating: 0, count: 4096)
+            return pid > 0 && pid != getpid() && proc_pidpath(pid, &buffer, 4096) > 0 && String(cString: buffer) == path
+        }
     }
 
     // MARK: Launching without a Dock icon
@@ -190,8 +210,15 @@ final class AppManager: ObservableObject {
     private func removeDockIconIfNeeded(_ app: NSRunningApplication) {
         guard Self.isAlive(app.processIdentifier) else { return }
         guard let id = app.bundleIdentifier, let entry = Store.shared.entry(for: id),
-              entry.hideFromDock, Store.shared.autoRelaunch, !launching.contains(id),
-              app.activationPolicy == .regular,
+              !launching.contains(id), app.activationPolicy == .regular,
+              !Self.hasTarget(app.processIdentifier) else { return }
+        // Opening an app that's hidden should bring it back, not leave a second copy running.
+        if let hidden = running().first(where: { $0.entry.bundleID == id && $0.isTucked && $0.app.processIdentifier != app.processIdentifier }) {
+            log.notice("closing second copy \(app.processIdentifier); restoring \(hidden.app.processIdentifier)")
+            app.terminate()
+            return restore(hidden)
+        }
+        guard entry.hideFromDock, Store.shared.autoRelaunch,
               // Never loop, whatever the app does.
               Date().timeIntervalSince(lastAutoRelaunch[id] ?? .distantPast) > 10 else { return }
         lastAutoRelaunch[id] = Date()
@@ -247,6 +274,24 @@ final class AppManager: ObservableObject {
         if !Self.isAlive(pid) { return done(true) }
         if Date() > deadline { return done(false) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.waitForExit(pid, until: deadline, done) }
+    }
+
+    /// Whether a process was started with a file, address or several options, such as a remote session.
+    /// Restarting it would lose that, so Tuck leaves it alone.
+    static func hasTarget(_ pid: pid_t) -> Bool {
+        var mib = [CTL_KERN, KERN_PROCARGS2, pid], size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return false }
+        var data = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &data, &size, nil, 0) == 0, size > 4 else { return false }
+        let argc = Int(data.withUnsafeBytes { $0.load(as: Int32.self) })
+        // Layout: argc, executable path, zero padding, then argc zero-terminated arguments.
+        var index = 4
+        while index < size, data[index] != 0 { index += 1 }
+        while index < size, data[index] == 0 { index += 1 }
+        let args = data[index..<size].split(separator: 0, maxSplits: argc, omittingEmptySubsequences: false)
+            .prefix(argc).dropFirst().map { String(decoding: $0, as: UTF8.self) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("-psn") }
+        return args.count > 1 || args.contains { !$0.hasPrefix("-") }
     }
 
     // MARK: Quitting Tuck

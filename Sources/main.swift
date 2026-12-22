@@ -115,7 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func grant() { manager.openTrustSettings() }
     @objc private func restore(_ sender: NSMenuItem) { (sender.representedObject as? RunningManaged).map(manager.restore) }
-    @objc private func quitApp(_ sender: NSMenuItem) { _ = (sender.representedObject as? RunningManaged)?.app.terminate() }
+    @objc private func quitApp(_ sender: NSMenuItem) { (sender.representedObject as? RunningManaged).map(manager.quit) }
     @objc private func forceQuit(_ sender: NSMenuItem) {
         if let item = sender.representedObject as? RunningManaged { manager.forceQuit(item.app) }
     }
