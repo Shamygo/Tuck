@@ -64,6 +64,8 @@ Turn on **Open Tuck at login** in Settings so it's always running.
 
 **The Dock icon is still there.** If the app is pinned, right-click its icon and choose **Options > Remove from Dock**. Otherwise, open Tuck's menu and choose **Relaunch … Without Dock Icon**. Some apps turn their own icon back on.
 
+**An app closes and doesn't come back when I open it.** Update to Tuck 1.3 or later. Earlier versions did this with apps that keep a helper running in the background, such as AnyDesk.
+
 **I can't see Tuck in the menu bar.** The menu bar may be full. Open Tuck again from Applications to show its settings.
 
 **I use SmartClose.** Tuck works with [SmartClose](https://github.com/mahirozdin/SmartClose). It adds itself and your chosen apps to SmartClose's ignore list, and briefly restarts SmartClose when that list changes. The two apps aren't affiliated.

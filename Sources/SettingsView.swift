@@ -56,8 +56,8 @@ struct SettingsView: View {
     private func add(_ url: URL) {
         guard let entry = store.add(url: url) else { return }
         manager.refresh()
-        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: entry.bundleID).first,
-           running.activationPolicy == .regular { confirmRelaunch(running, entry) }
+        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: entry.bundleID)
+            .first(where: { $0.activationPolicy == .regular }) { confirmRelaunch(running, entry) }
     }
 
     private func choose() {

@@ -23,6 +23,8 @@ final class SmartCloseSync {
 
     /// Waits a moment so adding several apps causes one restart.
     func schedule() {
+        // Test builds that share this code must never touch the real SmartClose settings.
+        guard Bundle.main.bundleIdentifier == "local.tuck.app" else { return }
         pending?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.sync() }
         pending = work

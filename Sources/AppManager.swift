@@ -21,6 +21,7 @@ final class AppManager: ObservableObject {
 
     private var tucked: Set<pid_t> = []
     private var launching: Set<String> = []
+    private var hasHelpers: Set<String> = []
     private var lastAutoRelaunch: [String: Date] = [:]
     private var observers: [NSObjectProtocol] = []
     private var trustTimer: Timer?
@@ -82,13 +83,22 @@ final class AppManager: ObservableObject {
     }
 
     func running() -> [RunningManaged] {
-        managedApps().map { app, entry in
+        let all = managedApps().map { app, entry in
             // macOS doesn't report isHidden for apps without a Dock icon, so ask the app itself.
             let hidden = trusted ? AX.bool(AX.app(app.processIdentifier), kAXHiddenAttribute) : nil
             return RunningManaged(app: app, entry: entry,
                                   isTucked: hidden == true || app.isHidden || tucked.contains(app.processIdentifier))
+        }
+        // Some apps (AnyDesk, for one) run invisible helpers under the same bundle ID. List the copy with the windows.
+        return Dictionary(grouping: all, by: \.entry.bundleID).values.flatMap { copies -> [RunningManaged] in
+            guard trusted, copies.count > 1 else { return copies }
+            hasHelpers.insert(copies[0].entry.bundleID)
+            let real = copies.filter { $0.showsInDock || $0.isTucked || hasWindows($0.app) }
+            return real.isEmpty ? [copies[0]] : real
         }.sorted { $0.entry.name.localizedCaseInsensitiveCompare($1.entry.name) == .orderedAscending }
     }
+
+    private func hasWindows(_ app: NSRunningApplication) -> Bool { !AX.windows(AX.app(app.processIdentifier)).isEmpty }
 
     func refresh() {
         interceptor.setManaged(Set(managedApps().map { $0.0.processIdentifier }))
@@ -173,11 +183,17 @@ final class AppManager: ObservableObject {
 
     private func launched(_ app: NSRunningApplication) {
         refresh()
+        // Helpers can start as normal apps and drop their Dock icon a moment later.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.removeDockIconIfNeeded(app) }
+    }
+
+    private func removeDockIconIfNeeded(_ app: NSRunningApplication) {
+        guard Self.isAlive(app.processIdentifier) else { return }
         guard let id = app.bundleIdentifier, let entry = Store.shared.entry(for: id),
               entry.hideFromDock, Store.shared.autoRelaunch, !launching.contains(id),
               app.activationPolicy == .regular,
               // Never loop, whatever the app does.
-              Date().timeIntervalSince(lastAutoRelaunch[id] ?? .distantPast) > 30 else { return }
+              Date().timeIntervalSince(lastAutoRelaunch[id] ?? .distantPast) > 10 else { return }
         lastAutoRelaunch[id] = Date()
         relaunchWithoutDockIcon(app, entry)
     }
@@ -191,11 +207,13 @@ final class AppManager: ObservableObject {
 
     private func quitAndReopen(_ app: NSRunningApplication, _ entry: ManagedApp, retries: Int) {
         let id = entry.bundleID
+        // Helpers already running under this ID may outlive the window, and don't mean the app was reopened.
+        let helpers = Set(Self.liveInstances(of: id).map(\.processIdentifier))
         app.terminate()
         waitForExit(app.processIdentifier, until: Date() + 60) { exited in
             guard exited else { return self.finishRelaunch(id, "Didn't quit, so it still has its Dock icon.") }
             // Someone may have opened it from the Dock in the meantime. That copy has an icon, so it needs the same treatment.
-            if let other = Self.liveInstance(of: id) {
+            if let other = Self.liveInstances(of: id).first(where: { !helpers.contains($0.processIdentifier) }) {
                 guard other.activationPolicy == .regular else { return self.finishRelaunch(id, nil) }
                 guard retries > 0 else { return self.finishRelaunch(id, "It was reopened with its Dock icon. Try again from Tuck's menu.") }
                 return self.quitAndReopen(other, entry, retries: retries - 1)
@@ -220,8 +238,8 @@ final class AppManager: ObservableObject {
 
     private static func isAlive(_ pid: pid_t) -> Bool { pid > 0 && (kill(pid, 0) == 0 || errno == EPERM) }
 
-    private static func liveInstance(of id: String) -> NSRunningApplication? {
-        NSRunningApplication.runningApplications(withBundleIdentifier: id).first { isAlive($0.processIdentifier) }
+    private static func liveInstances(of id: String) -> [NSRunningApplication] {
+        NSRunningApplication.runningApplications(withBundleIdentifier: id).filter { isAlive($0.processIdentifier) }
     }
 
     /// Checks the process itself. NSRunningApplication.isTerminated can lag many seconds when an app leaves helpers running.
@@ -237,6 +255,8 @@ final class AppManager: ObservableObject {
     func releaseAll(_ done: @escaping () -> Void) {
         let items = running().filter { item in
             let agent = item.app.bundleURL.flatMap { Bundle(url: $0) }?.object(forInfoDictionaryKey: "LSUIElement")
+            // A helper on its own has nothing to show; opening it would pop up a window.
+            if !item.isTucked && hasHelpers.contains(item.entry.bundleID) && !hasWindows(item.app) { return false }
             let isNaturalAgent = (agent as? Bool) == true || (agent as? String) == "1"
             return item.isTucked || (!item.showsInDock && !isNaturalAgent)
         }
