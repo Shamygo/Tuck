@@ -1,0 +1,260 @@
+import AppKit
+import os
+
+let log = Logger(subsystem: "local.tuck.app", category: "tuck")
+
+struct RunningManaged {
+    let app: NSRunningApplication
+    let entry: ManagedApp
+    let isTucked: Bool
+    var showsInDock: Bool { app.activationPolicy == .regular }
+}
+
+/// Launches whitelisted apps without a Dock icon, hides them, and brings them back.
+final class AppManager: ObservableObject {
+    static let shared = AppManager()
+    let interceptor = ClickInterceptor()
+    var onChange: (() -> Void)?
+
+    @Published private(set) var trusted = AXIsProcessTrusted()
+    @Published private(set) var status: [String: String] = [:]   // bundle ID -> note shown in Settings
+
+    private var tucked: Set<pid_t> = []
+    private var launching: Set<String> = []
+    private var lastAutoRelaunch: [String: Date] = [:]
+    private var observers: [NSObjectProtocol] = []
+    private var trustTimer: Timer?
+
+    func start() {
+        interceptor.onRedButton = { [weak self] pid in self?.tuck(pid) }
+        let center = NSWorkspace.shared.notificationCenter
+        func on(_ name: Notification.Name, _ body: @escaping (NSRunningApplication) -> Void) {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { note in
+                if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { body(app) }
+            })
+        }
+        on(NSWorkspace.didLaunchApplicationNotification) { [weak self] in self?.launched($0) }
+        on(NSWorkspace.didTerminateApplicationNotification) { [weak self] in
+            self?.tucked.remove($0.processIdentifier); self?.refresh()
+        }
+        on(NSWorkspace.didActivateApplicationNotification) { [weak self] in
+            if self?.tucked.remove($0.processIdentifier) != nil { self?.refresh() }
+        }
+        if !trusted { requestTrust() }
+        SmartCloseSync.shared.schedule()
+        trustTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.checkTrust() }
+        checkTrust()
+        refresh()
+    }
+
+    // MARK: Permission
+
+    func requestTrust() {
+        AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+    }
+
+    /// Opens the Accessibility list and shows Tuck in Finder, ready to drag in if macOS hasn't listed it.
+    func openTrustSettings() {
+        requestTrust()
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func checkTrust() {
+        let now = AXIsProcessTrusted()
+        if now != trusted { trusted = now; onChange?() }
+        if now && !interceptor.isRunning {
+            let ok = interceptor.start()
+            log.notice("click interceptor started: \(ok)")
+        }
+        interceptor.keepFirst()
+    }
+
+    // MARK: State
+
+    private func managedApps() -> [(NSRunningApplication, ManagedApp)] {
+        NSWorkspace.shared.runningApplications.compactMap { app in
+            guard !app.isTerminated, let entry = Store.shared.entry(for: app.bundleIdentifier) else { return nil }
+            return (app, entry)
+        }
+    }
+
+    func running() -> [RunningManaged] {
+        managedApps().map { app, entry in
+            // macOS doesn't report isHidden for apps without a Dock icon, so ask the app itself.
+            let hidden = trusted ? AX.bool(AX.app(app.processIdentifier), kAXHiddenAttribute) : nil
+            return RunningManaged(app: app, entry: entry,
+                                  isTucked: hidden == true || app.isHidden || tucked.contains(app.processIdentifier))
+        }.sorted { $0.entry.name.localizedCaseInsensitiveCompare($1.entry.name) == .orderedAscending }
+    }
+
+    func refresh() {
+        interceptor.setManaged(Set(managedApps().map { $0.0.processIdentifier }))
+        onChange?()
+    }
+
+    // MARK: Hide and restore
+
+    func tuck(_ pid: pid_t) {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return }
+        let ax = AX.app(pid)
+        let fullScreen = AX.windows(ax).filter { AX.bool($0, "AXFullScreen") == true }
+        fullScreen.forEach { AX.set($0, "AXFullScreen", false) }
+        // Leaving full screen is animated; hiding during the animation is ignored.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (fullScreen.isEmpty ? 0 : 1.2)) {
+            self.tucked.insert(pid)
+            AX.set(ax, kAXHiddenAttribute, true)
+            self.refresh()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                guard self.tucked.contains(pid) else { return }
+                if AX.bool(ax, kAXHiddenAttribute) == true || app.isHidden { log.notice("tucked \(pid)"); return }
+                if app.hide() { log.notice("tucked \(pid) with hide()"); return }
+                log.notice("app \(pid) ignored hide; minimizing its windows")
+                AX.windows(ax).forEach { AX.set($0, kAXMinimizedAttribute, true) }
+            }
+        }
+    }
+
+    func restore(_ item: RunningManaged) {
+        let app = item.app, pid = app.processIdentifier, ax = AX.app(pid)
+        log.notice("restoring \(pid) from the menu")
+        let wasMinimized = tucked.remove(pid) != nil && AX.bool(ax, kAXHiddenAttribute) != true
+        AX.set(ax, kAXHiddenAttribute, false)
+        app.unhide()
+        if wasMinimized { AX.windows(ax).forEach { AX.set($0, kAXMinimizedAttribute, false) } }
+        NSApp.yieldActivation(to: app)
+        app.activate()
+        AX.set(ax, kAXFrontmostAttribute, true)
+        refresh()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            // Nothing to show: ask for a new window, as a Dock click would, keeping the current Dock state.
+            if !app.isTerminated && AX.windows(ax).isEmpty {
+                self.open(item.entry, withoutDockIcon: !item.showsInDock) { _ in }
+            }
+        }
+    }
+
+    /// Ends the app at once. Unsaved changes are lost, as with the Force Quit window.
+    func forceQuit(_ app: NSRunningApplication) {
+        let pid = app.processIdentifier
+        guard pid > 0, !app.isTerminated else { return }
+        log.notice("force quitting \(pid)")
+        if !app.forceTerminate() { kill(pid, SIGKILL) }
+    }
+
+    // MARK: Launching without a Dock icon
+
+    private static let noDockOption: String? = {
+        let path = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/LaunchServices"
+        guard let handle = dlopen(path, RTLD_NOW), let symbol = dlsym(handle, "_kLSOpenOptionUIElementLaunchKey") else { return nil }
+        return symbol.assumingMemoryBound(to: CFString.self).pointee as String
+    }()
+
+    /// Uses a private LaunchServices option. The app's files are never modified.
+    /// If a macOS update removes it, apps simply launch normally.
+    private func open(_ entry: ManagedApp, withoutDockIcon: Bool, activate: Bool = true, newInstance: Bool = false,
+                      done: @escaping (NSRunningApplication?) -> Void) {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: entry.bundleID)
+            ?? (FileManager.default.fileExists(atPath: entry.path) ? URL(fileURLWithPath: entry.path) : nil) else { return done(nil) }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = activate
+        config.createsNewApplicationInstance = newInstance
+        let selector = NSSelectorFromString("_setAdditionalLSOpenOptions:")
+        if withoutDockIcon, let key = Self.noDockOption, config.responds(to: selector) {
+            config.perform(selector, with: [key: true] as NSDictionary)
+        }
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in
+            if let error { log.error("open \(entry.bundleID) failed: \(error.localizedDescription)") }
+            DispatchQueue.main.async { done(app) }
+        }
+    }
+
+    private func launched(_ app: NSRunningApplication) {
+        refresh()
+        guard let id = app.bundleIdentifier, let entry = Store.shared.entry(for: id),
+              entry.hideFromDock, Store.shared.autoRelaunch, !launching.contains(id),
+              app.activationPolicy == .regular,
+              // Never loop, whatever the app does.
+              Date().timeIntervalSince(lastAutoRelaunch[id] ?? .distantPast) > 30 else { return }
+        lastAutoRelaunch[id] = Date()
+        relaunchWithoutDockIcon(app, entry)
+    }
+
+    /// Asks the app to quit normally (it can still prompt to save), then starts it again without a Dock icon.
+    func relaunchWithoutDockIcon(_ app: NSRunningApplication, _ entry: ManagedApp) {
+        guard launching.insert(entry.bundleID).inserted else { return }
+        status[entry.bundleID] = "Relaunching…"
+        quitAndReopen(app, entry, retries: 1)
+    }
+
+    private func quitAndReopen(_ app: NSRunningApplication, _ entry: ManagedApp, retries: Int) {
+        let id = entry.bundleID
+        app.terminate()
+        waitForExit(app.processIdentifier, until: Date() + 60) { exited in
+            guard exited else { return self.finishRelaunch(id, "Didn't quit, so it still has its Dock icon.") }
+            // Someone may have opened it from the Dock in the meantime. That copy has an icon, so it needs the same treatment.
+            if let other = Self.liveInstance(of: id) {
+                guard other.activationPolicy == .regular else { return self.finishRelaunch(id, nil) }
+                guard retries > 0 else { return self.finishRelaunch(id, "It was reopened with its Dock icon. Try again from Tuck's menu.") }
+                return self.quitAndReopen(other, entry, retries: retries - 1)
+            }
+            // The old copy is gone, so ask for a new one: macOS can still list the old one as running for a while.
+            self.open(entry, withoutDockIcon: true, newInstance: true) { newApp in
+                guard let newApp else { return self.finishRelaunch(id, "Couldn't reopen this app.") }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    let hasIcon = newApp.activationPolicy == .regular
+                    log.notice("relaunched \(id, privacy: .public), Dock icon: \(hasIcon)")
+                    self.finishRelaunch(id, hasIcon ? "This app put its Dock icon back. Only its windows will hide." : nil)
+                }
+            }
+        }
+    }
+
+    private func finishRelaunch(_ id: String, _ note: String?) {
+        launching.remove(id)
+        status[id] = note
+        refresh()
+    }
+
+    private static func isAlive(_ pid: pid_t) -> Bool { pid > 0 && (kill(pid, 0) == 0 || errno == EPERM) }
+
+    private static func liveInstance(of id: String) -> NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: id).first { isAlive($0.processIdentifier) }
+    }
+
+    /// Checks the process itself. NSRunningApplication.isTerminated can lag many seconds when an app leaves helpers running.
+    private func waitForExit(_ pid: pid_t, until deadline: Date, _ done: @escaping (Bool) -> Void) {
+        if !Self.isAlive(pid) { return done(true) }
+        if Date() > deadline { return done(false) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { self.waitForExit(pid, until: deadline, done) }
+    }
+
+    // MARK: Quitting Tuck
+
+    /// Gives apps their windows and Dock icons back so nothing is left running out of reach.
+    func releaseAll(_ done: @escaping () -> Void) {
+        let items = running().filter { item in
+            let agent = item.app.bundleURL.flatMap { Bundle(url: $0) }?.object(forInfoDictionaryKey: "LSUIElement")
+            let isNaturalAgent = (agent as? Bool) == true || (agent as? String) == "1"
+            return item.isTucked || (!item.showsInDock && !isNaturalAgent)
+        }
+        let group = DispatchGroup()
+        for item in items where !item.app.isTerminated {
+            let ax = AX.app(item.app.processIdentifier)
+            if item.isTucked {
+                AX.set(ax, kAXHiddenAttribute, false)
+                item.app.unhide()
+                AX.windows(ax).forEach { AX.set($0, kAXMinimizedAttribute, false) }
+            }
+            group.enter()
+            // A normal open of a running app makes macOS restore its Dock icon.
+            open(item.entry, withoutDockIcon: false, activate: false) { _ in group.leave() }
+        }
+        var finished = false
+        let finish = { if !finished { finished = true; done() } }
+        group.notify(queue: .main, execute: finish)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: finish)
+    }
+}
