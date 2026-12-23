@@ -218,7 +218,7 @@ final class AppManager: ObservableObject {
             app.terminate()
             return restore(hidden)
         }
-        guard entry.hideFromDock, Store.shared.autoRelaunch,
+        guard entry.hideFromDock, Store.shared.autoRelaunch, !Store.shared.keepsDockIcon(id),
               // Never loop, whatever the app does.
               Date().timeIntervalSince(lastAutoRelaunch[id] ?? .distantPast) > 10 else { return }
         lastAutoRelaunch[id] = Date()
@@ -251,6 +251,7 @@ final class AppManager: ObservableObject {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                     let hasIcon = newApp.activationPolicy == .regular
                     log.notice("relaunched \(id, privacy: .public), Dock icon: \(hasIcon)")
+                    if Self.isAlive(newApp.processIdentifier) { Store.shared.recordRelaunch(id, iconReturned: hasIcon) }
                     self.finishRelaunch(id, hasIcon ? "This app put its Dock icon back. Only its windows will hide." : nil)
                 }
             }

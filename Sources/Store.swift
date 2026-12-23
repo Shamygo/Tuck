@@ -14,10 +14,14 @@ final class Store: ObservableObject {
     static let shared = Store()
     private let defaults = UserDefaults.standard
 
-    @Published var apps: [ManagedApp] = [] { didSet { save(); if apps.map(\.bundleID) != oldValue.map(\.bundleID) { SmartCloseSync.shared.schedule() } } }
+    @Published var apps: [ManagedApp] = [] { didSet { save(); forgetDockIcons(); if apps.map(\.bundleID) != oldValue.map(\.bundleID) { SmartCloseSync.shared.schedule() } } }
     @Published var autoRelaunch: Bool { didSet { defaults.set(autoRelaunch, forKey: "autoRelaunch") } }
 
+    /// How many times in a row each app put its Dock icon back after Tuck removed it.
+    private(set) var iconReturns: [String: Int] = [:] { didSet { defaults.set(iconReturns, forKey: "iconReturns") } }
+
     private init() {
+        iconReturns = defaults.dictionary(forKey: "iconReturns") as? [String: Int] ?? [:]
         defaults.register(defaults: ["autoRelaunch": true])
         autoRelaunch = defaults.bool(forKey: "autoRelaunch")
         if let data = defaults.data(forKey: "apps"),
@@ -26,6 +30,20 @@ final class Store: ObservableObject {
 
     private func save() {
         if let data = try? JSONEncoder().encode(apps) { defaults.set(data, forKey: "apps") }
+    }
+
+    /// Some apps, such as Gemini, always turn their icon back on, so restarting them achieves nothing.
+    /// It takes two in a row, because opening an app from the Dock while it starts also brings the icon back.
+    func keepsDockIcon(_ bundleID: String) -> Bool { iconReturns[bundleID, default: 0] >= 2 }
+
+    func recordRelaunch(_ bundleID: String, iconReturned: Bool) {
+        iconReturns[bundleID] = iconReturned ? iconReturns[bundleID, default: 0] + 1 : nil
+    }
+
+    /// Turning "No Dock icon" off and on again, or re-adding the app, lets Tuck try once more.
+    private func forgetDockIcons() {
+        let wanted = Set(apps.filter(\.hideFromDock).map(\.bundleID))
+        if iconReturns.keys.contains(where: { !wanted.contains($0) }) { iconReturns = iconReturns.filter { wanted.contains($0.key) } }
     }
 
     func entry(for bundleID: String?) -> ManagedApp? { apps.first { $0.bundleID == bundleID } }

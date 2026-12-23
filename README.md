@@ -63,7 +63,7 @@ Turn on **Open Tuck at login** in Settings so it's always running.
 
 **The red button closes the app as usual.** Check that Tuck is running and turned on in Accessibility. If you just updated Tuck, select it in the Accessibility list, click **-**, then add it again.
 
-**The Dock icon is still there.** If the app is pinned, right-click its icon and choose **Options > Remove from Dock**. Otherwise, open Tuck's menu and choose **Relaunch … Without Dock Icon**. Some apps turn their own icon back on.
+**The Dock icon is still there.** If the app is pinned, right-click its icon and choose **Options > Remove from Dock**. Otherwise, open Tuck's menu and choose **Relaunch … Without Dock Icon**. Some apps, such as Gemini, always turn their own icon back on. Tuck stops trying after two attempts, and only hides their windows. To make it try again, turn **No Dock icon** off and on in Settings. Others, such as Claude, sometimes turn it back on while they're running. Tuck can still hide them, and relaunching removes the icon again.
 
 **An app closes and doesn't come back when I open it.** Update to the latest version of Tuck. Earlier versions did this with apps that keep a helper running in the background, such as AnyDesk.
 

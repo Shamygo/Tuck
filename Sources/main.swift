@@ -59,12 +59,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         hidden.forEach { addApp(menu, $0) }
 
-        let open = apps.filter { !$0.isTucked && !$0.showsInDock }
+        let open = apps.filter { !$0.isTucked }
         if !open.isEmpty {
-            menu.addItem(.sectionHeader(title: "Open, Not in Dock"))
+            menu.addItem(.sectionHeader(title: "Open"))
             open.forEach { addApp(menu, $0) }
         }
-        let inDock = apps.filter { $0.showsInDock && $0.entry.hideFromDock }
+        let inDock = apps.filter { $0.showsInDock && $0.entry.hideFromDock && !Store.shared.keepsDockIcon($0.entry.bundleID) }
         if !inDock.isEmpty {
             menu.addItem(.sectionHeader(title: "Still in Dock"))
             inDock.forEach {

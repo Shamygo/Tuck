@@ -114,6 +114,9 @@ struct AppRow: View {
         if app.hideFromDock && Store.isPinnedInDock(app.bundleID) {
             return "Pinned to the Dock. Right-click its icon, then Options > Remove from Dock."
         }
+        if app.hideFromDock && Store.shared.keepsDockIcon(app.bundleID) {
+            return "This app always puts its Dock icon back. Only its windows will hide."
+        }
         return nil
     }
 }
